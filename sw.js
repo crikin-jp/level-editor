@@ -1,5 +1,5 @@
 // Change this release when deploying a new set of app files.
-const RELEASE = 'v1.0.0';
+const RELEASE = 'v1.0.1';
 const scope = self.registration.scope;
 const cachePrefix = 'level-editor/' + encodeURIComponent(scope) + '/';
 const cacheName = cachePrefix + RELEASE;
@@ -79,11 +79,12 @@ self.addEventListener('fetch', (event) => {
   if (!known.has(key)) return;
   event.respondWith(
     (async () => {
-      const cache = await caches.open(cacheName);
-      const cached = await cache.match(key);
+      const cache = await caches.open(cacheName).catch(() => null);
+      const cached = cache && (await cache.match(key).catch(() => null));
       if (cached) return cached;
       const response = await fetch(request);
-      if (response.ok) await cache.put(key, response.clone());
+      // A quota error during repair should not discard a usable network response.
+      if (cache && response.ok) await cache.put(key, response.clone()).catch(() => {});
       return response;
     })(),
   );

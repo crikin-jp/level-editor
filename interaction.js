@@ -22,8 +22,14 @@ export function bindScene(canvas, api) {
   let suppressCanvasClick = false;
   document.addEventListener(
     'pointerdown',
-    () => {
+    (e) => {
       suppressCanvasClick = false;
+      // A second finger may land on a HUD button or panel just outside the canvas.
+      if (pointers.size && e.pointerType === 'touch' && e.target !== canvas) {
+        e.preventDefault();
+        e.stopPropagation();
+        startPointer(e);
+      }
     },
     true,
   );
@@ -42,8 +48,8 @@ export function bindScene(canvas, api) {
   }
   function cancel() {
     stopTimer();
+    if (action?.ghost || action?.changed) api.preview(null, []);
     action = null;
-    api.preview(null, []);
     if (frame) {
       cancelAnimationFrame(frame);
       frame = 0;
@@ -51,27 +57,39 @@ export function bindScene(canvas, api) {
   }
   function cancelAll() {
     cancel();
+    if (pointers.size) suppressCanvasClick = true;
+    for (const id of pointers.keys()) {
+      if (canvas.hasPointerCapture(id)) canvas.releasePointerCapture(id);
+    }
     pointers.clear();
     cameraPair = false;
     previousPair = null;
     heldSpace = false;
   }
-  function land(p, o, ids = []) {
-    return vp.place(p.x, p.y, o.position.z, ids, api.state().snap ? api.state().step : 0);
+  function current(a, s) {
+    if (!a?.source) return true;
+    return a.source === s.objects && a.mode === s.mode && a.selection === s.selected;
   }
-  function dragAt(p) {
+  function dragAt(p, s = api.state()) {
     const a = action;
     if (!a) return;
+    if (!current(a, s)) {
+      cancel();
+      return;
+    }
+    const step = s.snap ? s.step : 0;
     if (a.type === 'place') {
-      const position = land(p, a.original);
+      const position = vp.place(p.x, p.y, a.original.position.z, [], step);
       a.ghost = { ...a.original, position };
       api.preview(a.ghost, []);
     } else if (a.type === 'move') {
-      const anchor = vp.project(a.original.position);
-      const position = land(
-        { x: anchor.x + p.x - a.start.x, y: anchor.y + p.y - a.start.y },
-        a.original,
-        a.items.map((o) => o.id),
+      const position = vp.place(
+        a.anchor.x + p.x - a.start.x,
+        a.anchor.y + p.y - a.start.y,
+        a.original.position.z,
+        a.ids,
+        step,
+        a.original.position.y,
       );
       a.changed = a.items.map((o) => ({
         ...o,
@@ -83,30 +101,32 @@ export function bindScene(canvas, api) {
       }));
       api.preview(null, a.changed);
     } else if (a.type === 'resize') {
-      const origin = vp.project(a.original.position),
-        axis = a.axis,
-        offset = { ...a.original.position };
-      offset[axis] += 1;
-      const end = vp.project(offset);
-      let dx = end.x - origin.x,
-        dy = end.y - origin.y;
-      if (dx * dx + dy * dy < 16) {
+      const axis = a.axis;
+      let { x: dx, y: dy } = a.direction;
+      const projectedLength = Math.hypot(dx, dy);
+      if (projectedLength < 0.01) {
         dx = axis === 'y' ? 0 : 24;
         dy = axis === 'y' ? -24 : 0;
+      } else if (projectedLength < 4) {
+        dx *= 4 / projectedLength;
+        dy *= 4 / projectedLength;
       }
-      const delta = ((p.x - a.start.x) * dx + (p.y - a.start.y) * dy) / (dx * dx + dy * dy);
-      const step = api.state().snap ? api.state().step : 0.01;
+      const travel = ((p.x - a.start.x) * dx + (p.y - a.start.y) * dy) / (dx * dx + dy * dy);
+      // Width and depth grow on both sides of the pivot; height grows upwards.
+      const size = a.original.size[axis];
+      const target = size + travel * (axis === 'y' ? 1 : 2);
+      const delta = (step ? Math.round(target / step) * step : target) - size;
       a.changed = a.items.map((o) => ({
         ...o,
-        size: { ...o.size, [axis]: Math.max(0.05, Math.round((o.size[axis] + delta) / step) * step) },
+        size: { ...o.size, [axis]: Math.max(0.000001, o.size[axis] + delta) },
       }));
       api.preview(null, a.changed);
     }
   }
-  canvas.addEventListener('pointerdown', (e) => {
+  function startPointer(e) {
     if (e.pointerType === 'mouse' && e.button > 2) return;
     e.preventDefault();
-    canvas.focus({ preventScroll: true });
+    if (!pointers.size) canvas.focus({ preventScroll: true });
     canvas.setPointerCapture(e.pointerId);
     const p = local(e);
     pointers.set(e.pointerId, p);
@@ -117,10 +137,7 @@ export function bindScene(canvas, api) {
       return;
     }
     if (cameraPair) return;
-    const s = api.state(),
-      hits = vp
-        .hit(p.x, p.y)
-        .filter((id) => s.objects.some((o) => o.id === id && s.visible[o.layer] && !s.locked[o.layer]));
+    const s = api.state();
     if (heldSpace || e.button === 1 || s.mode === 'pan' || s.mode === 'orbit' || e.button === 2) {
       action = { type: (s.mode === 'orbit' || e.button === 2) && !heldSpace ? 'orbit' : 'pan', last: p };
       return;
@@ -131,17 +148,24 @@ export function bindScene(canvas, api) {
         return;
       }
       const original = api.newObject();
-      action = { type: 'place', original, start: p };
+      action = { type: 'place', original, start: p, source: s.objects, mode: s.mode, selection: s.selected };
       dragAt(p);
       return;
     }
-    const original = s.objects.find((o) => s.selected.includes(o.id) && hits.includes(o.id));
+    const editable = (o) => o && s.visible[o.layer] && !s.locked[o.layer];
+    const byId = s.objectsById;
+    const hits = vp.hit(p.x, p.y).filter((id) => editable(byId.get(id)));
+    const selected = new Set(s.selected);
+    const original = byId.get(hits.find((id) => selected.has(id)));
+    const items = s.selected.map((id) => byId.get(id)).filter(editable);
     action = {
       type: 'tap',
       original,
-      items: s.objects.filter(
-        (o) => s.selected.includes(o.id) && s.visible[o.layer] && !s.locked[o.layer],
-      ),
+      items,
+      ids: items.map((o) => o.id),
+      source: s.objects,
+      mode: s.mode,
+      selection: s.selected,
       hits,
       start: p,
       last: p,
@@ -151,14 +175,15 @@ export function bindScene(canvas, api) {
     const target = hits[0];
     if (target && e.pointerType !== 'mouse') {
       pressTimer = setTimeout(() => {
-        if (action?.type === 'tap' && pointers.size === 1) {
+        if (action?.type === 'tap' && current(action, api.state()) && pointers.size === 1) {
           action = { type: 'done' };
-          api.select([target]);
+          if (!original) api.select([target]);
           api.inspect();
         }
       }, 570);
     }
-  });
+  }
+  canvas.addEventListener('pointerdown', startPointer);
   canvas.addEventListener('pointermove', (e) => {
     const p = local(e);
     if (!pointers.has(e.pointerId)) {
@@ -189,6 +214,8 @@ export function bindScene(canvas, api) {
     if (a.type === 'tap' && dist(a.start, p) > 5) {
       stopTimer();
       a.type = a.original ? (a.axis ? 'resize' : 'move') : 'done';
+      if (a.type === 'move') a.anchor = vp.project(a.original.position);
+      if (a.type === 'resize') a.direction = vp.axisVector(a.original, a.axis);
     }
     if (['move', 'place', 'resize'].includes(a.type)) {
       a.last = p;
@@ -212,13 +239,14 @@ export function bindScene(canvas, api) {
       return;
     }
     const a = action;
-    if (!aborted && a) {
+    const s = api.state();
+    if (!aborted && a && current(a, s)) {
       if (a.type === 'place') {
-        dragAt(p);
+        dragAt(p, s);
         api.add(a.ghost);
       }
       if (a.type === 'move' || a.type === 'resize') {
-        dragAt(p);
+        dragAt(p, s);
         api.replace(a.changed);
       }
       if (a.type === 'tap') api.pick(a.hits, a.extend);
@@ -233,6 +261,7 @@ export function bindScene(canvas, api) {
     'wheel',
     (e) => {
       e.preventDefault();
+      if (pointers.size) cancelAll();
       const p = local(e);
       vp.zoom(Math.exp(-Math.max(-400, Math.min(400, e.deltaY)) * 0.0016), p.x, p.y);
       api.draw();
@@ -243,7 +272,8 @@ export function bindScene(canvas, api) {
     if (
       e.code === 'Space' &&
       !document.querySelector('dialog[open]') &&
-      !e.target.closest('input,textarea,select,button')
+      e.target instanceof Element &&
+      !e.target.closest('input,textarea,select,button,[contenteditable]:not([contenteditable="false"])')
     ) {
       heldSpace = true;
       e.preventDefault();

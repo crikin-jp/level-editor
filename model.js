@@ -31,7 +31,7 @@ const templates = new Map(catalog.map((item) => [item.typeId, item]));
 const kinds = new Set(catalog.map((item) => item.kind));
 const layers = new Set(['play', 'front', 'back']);
 const clone = (value) => structuredClone(value);
-const freshId = () =>
+export const freshId = () =>
   globalThis.crypto.randomUUID?.() ??
   Array.from(globalThis.crypto.getRandomValues(new Uint8Array(16)), (byte) =>
     byte.toString(16).padStart(2, '0'),
@@ -112,26 +112,58 @@ function validVector(value, positive = false) {
   );
 }
 
-export function validateStage(value) {
+function invalidObject(index, message) {
+  throw new Error('配置物 ' + (index + 1) + '　' + message);
+}
+
+function checkJsonNumbers(value, previous) {
+  if (value === previous) return;
+  if (typeof value === 'number' && !Number.isFinite(value)) {
+    // JSON.parse accepts 1e400 as Infinity, but JSON.stringify silently writes null.
+    throw new Error('JSONに書き出せる範囲を超えた数値があります。');
+  }
+  if (value && typeof value === 'object') {
+    for (const key of Object.keys(value)) checkJsonNumbers(value[key], previous?.[key]);
+  }
+}
+
+/** Check a candidate without cloning. Only pass a previous stage when its records are immutable and validated. */
+export function assertStage(value, previous) {
   if (!record(value) || value.format !== 'level-editor')
     throw new Error('レベルエディターのステージJSONを選んでください。');
   if (value.version !== 1) throw new Error('このステージのバージョンには対応していません。');
   if (!text(value.id) || !text(value.name) || !Array.isArray(value.objects))
     throw new Error('ステージ名・ID・配置物を確認してください。');
-  const ids = new Set();
-  for (const [index, object] of value.objects.entries()) {
-    const fail = (message) => {
-      throw new Error('配置物 ' + (index + 1) + '　' + message);
-    };
-    if (!record(object) || !text(object.id) || !text(object.name) || !text(object.typeId))
-      fail('名前・ID・種類IDが必要です。');
-    if (ids.has(object.id)) fail('IDが重複しています。');
-    ids.add(object.id);
-    if (!kinds.has(object.kind) || !layers.has(object.layer)) fail('分類またはレイヤーが不明です。');
-    if (!validVector(object.position) || !validVector(object.rotation))
-      fail('位置と回転には3軸の数値が必要です。');
-    if (!validVector(object.size, true)) fail('幅・高さ・奥行きには正の数値が必要です。');
-    if (!record(object.settings)) fail('個別設定を読み取れません。');
+  for (const key of Object.keys(value)) {
+    if (key !== 'objects') checkJsonNumbers(value[key], previous?.[key]);
   }
+  const prior = previous?.objects;
+  if (value.objects === prior) return;
+  const ids = new Set();
+  let priorRecords;
+  for (let index = 0; index < value.objects.length; index++) {
+    const object = value.objects[index];
+    if (!record(object)) invalidObject(index, '配置物のデータを確認してください。');
+    if (ids.has(object.id)) invalidObject(index, 'IDが重複しています。');
+    ids.add(object.id);
+    if (prior?.[index] === object) continue;
+    // A removal or reorder shifts existing records. Build the lookup only in that case.
+    if (prior && index < prior.length && prior[index].id !== object.id) {
+      priorRecords ??= new Set(prior);
+      if (priorRecords.has(object)) continue;
+    }
+    if (!text(object.id) || !text(object.name) || !text(object.typeId))
+      invalidObject(index, '名前・ID・種類IDが必要です。');
+    if (!kinds.has(object.kind) || !layers.has(object.layer)) invalidObject(index, '分類またはレイヤーが不明です。');
+    if (!validVector(object.position) || !validVector(object.rotation))
+      invalidObject(index, '位置と回転には3軸の数値が必要です。');
+    if (!validVector(object.size, true)) invalidObject(index, '幅・高さ・奥行きには正の数値が必要です。');
+    if (!record(object.settings)) invalidObject(index, '個別設定を読み取れません。');
+    checkJsonNumbers(object, prior?.[index]);
+  }
+}
+
+export function validateStage(value) {
+  assertStage(value);
   return clone(value);
 }

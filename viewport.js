@@ -32,15 +32,16 @@ const BOX_EDGES = [
   [3, 7],
 ];
 const LIGHT = unit([-0.62, 1, 0.46]);
+const EMPTY_VERTICES = new Float32Array(0);
 const vert = `
   attribute vec3 a_pos;
   attribute vec4 a_color;
-  uniform vec3 origin,right,up,nearAxis;
+  uniform vec3 origin,right,up,nearAxis,localOffset;
   uniform vec2 scale;
-  uniform float depthScale;
+  uniform float depthScale,localMesh;
   varying lowp vec4 color;
   void main(){
-    vec3 p=a_pos-origin;
+    vec3 p=a_pos+(localMesh>.5?localOffset:-origin);
     gl_Position=vec4(dot(right,p)*scale.x, dot(up,p)*scale.y-.08, -dot(nearAxis,p)*depthScale,1.);
     color=a_color;
   }`;
@@ -71,7 +72,7 @@ function makeGPU(surface) {
   const attrPos = gl.getAttribLocation(program, 'a_pos'),
     attrColor = gl.getAttribLocation(program, 'a_color');
   const u = Object.fromEntries(
-    ['origin', 'right', 'up', 'nearAxis', 'scale', 'depthScale'].map((k) => [
+    ['origin', 'right', 'up', 'nearAxis', 'scale', 'depthScale', 'localOffset', 'localMesh'].map((k) => [
       k,
       gl.getUniformLocation(program, k),
     ]),
@@ -85,7 +86,11 @@ function makeGPU(surface) {
     gl.vertexAttribPointer(attrColor, 4, gl.FLOAT, false, 28, 12);
     gl.drawArrays(primitive, 0, vertices.length / 7);
   }
-  function opaque(rec) {
+  function setOffset(rec, cam) {
+    gl.uniform3f(u.localOffset, rec.x - cam.x, rec.y - cam.y, rec.z - cam.z);
+  }
+  function opaque(rec, cam) {
+    setOffset(rec, cam);
     if (!rec.buffer) {
       rec.buffer = gl.createBuffer();
       send(rec.verts, gl.TRIANGLES, rec.buffer, gl.STATIC_DRAW);
@@ -114,7 +119,9 @@ function makeGPU(surface) {
       gl.enable(gl.DEPTH_TEST);
       gl.depthFunc(gl.LEQUAL);
       gl.disable(gl.BLEND);
-      for (const rec of list) opaque(rec);
+      gl.uniform1f(u.localMesh, 1);
+      for (const rec of list) opaque(rec, cam);
+      gl.uniform1f(u.localMesh, 0);
       gl.enable(gl.BLEND);
       gl.blendFuncSeparate(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA, gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
       gl.depthMask(false);
@@ -122,6 +129,8 @@ function makeGPU(surface) {
       send(shadow, gl.TRIANGLES, stream, gl.STREAM_DRAW);
       if (ghost) {
         // Only front surfaces contribute to the translucent preview.
+        gl.uniform1f(u.localMesh, 1);
+        setOffset(ghost, cam);
         gl.depthMask(true);
         gl.colorMask(false, false, false, false);
         send(ghost.verts, gl.TRIANGLES, stream, gl.STREAM_DRAW);
@@ -135,30 +144,71 @@ function makeGPU(surface) {
   };
 }
 function bounds(o) {
-  const b = basis(o.rotation);
-  return { o, b, corners: localCorners(o).map((p) => toWorld(p, o, b)), buffer: null, verts: null };
+  const b = basis(o.rotation),
+    corners = localCorners(o).map((p) => rotate(p, b));
+  return {
+    o,
+    b,
+    corners,
+    id: o.id,
+    kind: o.kind,
+    typeId: o.typeId,
+    facing: o.settings?.facing,
+    sx: o.size.x,
+    sy: o.size.y,
+    sz: o.size.z,
+    rx: o.rotation.x,
+    ry: o.rotation.y,
+    rz: o.rotation.z,
+    x: o.position.x,
+    y: o.position.y,
+    z: o.position.z,
+    buffer: null,
+    verts: null,
+    minX: Math.min(...corners.map((p) => p[0])),
+    maxX: Math.max(...corners.map((p) => p[0])),
+    minZ: Math.min(...corners.map((p) => p[2])),
+    maxZ: Math.max(...corners.map((p) => p[2])),
+  };
+}
+function sameModel(rec, o) {
+  return (
+    rec.kind === o.kind &&
+    rec.typeId === o.typeId &&
+    rec.facing === o.settings?.facing &&
+    rec.sx === o.size.x &&
+    rec.sy === o.size.y &&
+    rec.sz === o.size.z &&
+    rec.rx === o.rotation.x &&
+    rec.ry === o.rotation.y &&
+    rec.rz === o.rotation.z
+  );
 }
 function buildVertices(rec, ghost = false) {
   const { o, b } = rec,
     faces = buildModel(o),
-    verts = new Float32Array(faces.length * 21),
-    origin = vec(o.position);
+    verts = new Float32Array(faces.length * 21);
   let i = 0;
   for (const face of faces) {
     const normal = rotate(face.n, b),
       shade = 0.77 + 0.31 * Math.max(0, dot(normal, LIGHT)) + 0.04 * Math.max(0, normal[1]);
-    const color = face.c
-      .slice(0, 3)
-      .map((v, k) => clamp(v * shade + (k === 2 ? 0.026 : k === 1 ? 0.014 : 0), 0, 1));
+    const color = [
+      clamp(face.c[0] * shade, 0, 1),
+      clamp(face.c[1] * shade + 0.014, 0, 1),
+      clamp(face.c[2] * shade + 0.026, 0, 1),
+    ];
     if (ghost) {
       color[0] = color[0] * 0.54 + 0.42;
       color[1] = color[1] * 0.54 + 0.38;
       color[2] = color[2] * 0.54 + 0.17;
     }
     for (const p of face.p) {
-      const v = add(rotate(p, b), origin);
-      verts.set([...v, ...color, ghost ? 0.58 : 1], i);
-      i += 7;
+      for (let axis = 0; axis < 3; axis++)
+        verts[i++] = p[0] * b[0][axis] + p[1] * b[1][axis] + p[2] * b[2][axis];
+      verts[i++] = color[0];
+      verts[i++] = color[1];
+      verts[i++] = color[2];
+      verts[i++] = ghost ? 0.58 : 1;
     }
   }
   rec.verts = verts;
@@ -201,7 +251,14 @@ export function createViewport(canvas) {
   const surface = document.createElement('canvas');
   const landscape = document.createElement('canvas'),
     landscapeCtx = landscape.getContext('2d', { alpha: false });
+  // Keep the stage pixels independent of the selection and marker overlays.
+  const stageCanvas = document.createElement('canvas'),
+    stageCtx = stageCanvas.getContext('2d', { alpha: false });
   let backdropKey = '';
+  let stageKey = '',
+    stamp = 0,
+    lastGhost = null,
+    preview = null;
   let gpu;
   try {
     gpu = makeGPU(surface);
@@ -217,10 +274,12 @@ export function createViewport(canvas) {
     lastObjects = [];
   surface.addEventListener('webglcontextlost', (e) => {
     e.preventDefault();
+    stageKey = '';
     if (!document.hidden) draw(lastObjects, lastOptions);
   });
   surface.addEventListener('webglcontextrestored', () => {
     for (const r of cache.values()) r.buffer = null;
+    stageKey = '';
     gpu = makeGPU(surface);
     draw(lastObjects, lastOptions);
   });
@@ -241,39 +300,78 @@ export function createViewport(canvas) {
       ppu: Math.min(w / (w < 550 ? 17.5 : 26.8), h / 9.6) * camera.scale,
     });
   }
-  function projectVec(p) {
-    const offset = sub(p, vec(camera));
+  function projectXYZ(x, y, z) {
+    x -= camera.x;
+    y -= camera.y;
+    z -= camera.z;
+    const { right, up, near, ppu, w, h } = frame;
     return {
-      x: frame.w * 0.5 + dot(offset, frame.right) * frame.ppu,
-      y: frame.h * 0.54 - dot(offset, frame.up) * frame.ppu,
-      depth: dot(offset, frame.near),
+      x: w * 0.5 + (x * right[0] + y * right[1] + z * right[2]) * ppu,
+      y: h * 0.54 - (x * up[0] + y * up[1] + z * up[2]) * ppu,
+      depth: x * near[0] + y * near[1] + z * near[2],
     };
   }
+  const projectVec = (p) => projectXYZ(p[0], p[1], p[2]);
+  const projectCorner = (p, rec) => projectXYZ(p[0] + rec.x, p[1] + rec.y, p[2] + rec.z);
   function ray(x, y) {
     const horizontal = (x - frame.w * 0.5) / frame.ppu,
       vertical = (frame.h * 0.54 - y) / frame.ppu;
     return add(vec(camera), add(mul(frame.right, horizontal), mul(frame.up, vertical)));
   }
-  function within(rec) {
-    const pts = rec.corners.map(projectVec),
-      xs = pts.map((p) => p.x),
-      ys = pts.map((p) => p.y);
-    return (
-      Math.max(...xs) >= -24 &&
-      Math.min(...xs) <= frame.w + 24 &&
-      Math.max(...ys) >= -24 &&
-      Math.min(...ys) <= frame.h + 24
-    );
+  function inRange(o) {
+    // The Manhattan radius contains all eight rotated corners about the bottom-center pivot.
+    // Distant objects require no cached record, basis, projected corner or GPU allocation.
+    const p = o.position,
+      s = o.size,
+      x = p.x - camera.x,
+      y = p.y - camera.y,
+      z = p.z - camera.z;
+    const reach = (s.x + s.z) * 0.5 + s.y;
+    const horizontal = x * frame.right[0] + z * frame.right[2];
+    if (Math.abs(horizontal) > frame.xLimit + reach) return false;
+    const up = frame.up,
+      vertical = x * up[0] + y * up[1] + z * up[2];
+    return vertical + reach >= frame.yLow && vertical - reach <= frame.yHigh;
+  }
+  function screenBounds(rec) {
+    let left = Infinity,
+      right = -Infinity,
+      top = Infinity,
+      bottom = -Infinity,
+      depth = 0;
+    for (const p of rec.corners) {
+      const q = projectCorner(p, rec);
+      left = Math.min(left, q.x);
+      right = Math.max(right, q.x);
+      top = Math.min(top, q.y);
+      bottom = Math.max(bottom, q.y);
+      depth = Math.max(depth, Math.abs(q.depth));
+    }
+    Object.assign(rec, { left, right, top, bottom, depth });
+    return right >= -24 && left <= frame.w + 24 && bottom >= -24 && top <= frame.h + 24;
   }
   function rayHits(x, y, records) {
     const from = ray(x, y),
       dir = mul(frame.near, -1);
-    return records
-      .map((rec) => ({ rec, t: intersect(rec.o, rec.b, from, dir) }))
-      .filter((item) => item.t !== null)
-      .sort((a, b) => a.t - b.t);
+    const hits = [];
+    for (const rec of records) {
+      if (x < rec.left - 0.0001 || x > rec.right + 0.0001 || y < rec.top - 0.0001 || y > rec.bottom + 0.0001)
+        continue;
+      const t = intersect(rec.o, rec.b, from, dir);
+      if (t !== null) hits.push({ rec, t });
+    }
+    return hits.sort((a, b) => a.t - b.t);
   }
   function heightAt(rec, x, z) {
+    const dx = x - rec.x,
+      dz = z - rec.z;
+    if (
+      dx < rec.minX - 0.000001 ||
+      dx > rec.maxX + 0.000001 ||
+      dz < rec.minZ - 0.000001 ||
+      dz > rec.maxZ + 0.000001
+    )
+      return null;
     const t = intersect(rec.o, rec.b, [x, 0, z], [0, -1, 0]);
     return t === null ? null : -t;
   }
@@ -283,13 +381,8 @@ export function createViewport(canvas) {
     const minR = matchMedia('(pointer: coarse)').matches ? 19 : 9;
     for (const rec of active) {
       if (terrainKinds.has(rec.o.kind) || exact.some((item) => item.rec === rec)) continue;
-      const pts = rec.corners.map(projectVec);
-      const loX = Math.min(...pts.map((p) => p.x)),
-        hiX = Math.max(...pts.map((p) => p.x)),
-        loY = Math.min(...pts.map((p) => p.y)),
-        hiY = Math.max(...pts.map((p) => p.y));
-      const dx = Math.max(loX - x, x - hiX, 0),
-        dy = Math.max(loY - y, y - hiY, 0);
+      const dx = Math.max(rec.left - x, x - rec.right, 0),
+        dy = Math.max(rec.top - y, y - rec.bottom, 0);
       if (Math.hypot(dx, dy) <= minR) halo.push({ rec, dist: Math.hypot(dx, dy) });
     }
     halo.sort((a, b) => a.dist - b.dist);
@@ -304,11 +397,11 @@ export function createViewport(canvas) {
     const yy = Math.abs(near[2]) > 0.001 ? point[1] + (near[1] * (z - point[2])) / near[2] : 0;
     return { x: xx, y: yy, z };
   }
-  function place(x, y, z = 0, excludeIds = [], gridStep = 0) {
+  function place(x, y, z = 0, excludeIds = [], gridStep = 0, freeY = 0) {
     const point = plane(x, y, z);
     const snap = (v) => (gridStep > 0 ? Math.round(v / gridStep) * gridStep : v);
     const xx = snap(point.x),
-      yy = snap(point.y);
+      yy = Math.abs(frame.near[2]) <= 0.001 ? freeY : snap(point.y);
     const exclude = new Set(excludeIds),
       solids = active
         .filter((r) => terrainKinds.has(r.o.kind) || r.o.kind === 'moving_platform')
@@ -330,8 +423,12 @@ export function createViewport(canvas) {
     }
     return { x: xx, y: nearest ?? yy, z };
   }
+  function axisVector(o, axis) {
+    const direction = basis(o.rotation)[{ x: 0, y: 1, z: 2 }[axis]];
+    return { x: dot(direction, frame.right) * frame.ppu, y: -dot(direction, frame.up) * frame.ppu };
+  }
   function gridData(options) {
-    if (!options.grid) return new Float32Array(0);
+    if (!options.grid) return EMPTY_VERTICES;
     const step = frame.ppu > 15 ? 1 : frame.ppu > 6 ? 2 : 5;
     const extent = Math.min(240, Math.ceil(((frame.w / frame.ppu) * 0.84) / step) * step);
     const xc = Math.floor(camera.x / step) * step,
@@ -400,12 +497,12 @@ export function createViewport(canvas) {
     }
     return new Float32Array(arr);
   }
-  function fallback(list, grid, shade) {
+  function fallback(ctx, list, grid, shade) {
     // Project every triangle in the same camera basis as the GPU path.
     const triangles = [];
-    const collect = (v) => {
+    const collect = (v, x = 0, y = 0, z = 0) => {
       for (let i = 0; i < v.length; i += 21) {
-        const pts = [i, i + 7, i + 14].map((j) => projectVec(v.subarray(j, j + 3)));
+        const pts = [i, i + 7, i + 14].map((j) => projectXYZ(v[j] + x, v[j + 1] + y, v[j + 2] + z));
         triangles.push({
           p: pts,
           z: pts.reduce((v, p) => v + p.depth, 0) / 3,
@@ -413,7 +510,7 @@ export function createViewport(canvas) {
         });
       }
     };
-    list.forEach((r) => collect(r.verts));
+    list.forEach((r) => collect(r.verts, r.x, r.y, r.z));
     collect(shade);
     for (let i = 0; i < grid.length; i += 14) {
       const a = projectVec(grid.subarray(i, i + 3)),
@@ -440,7 +537,7 @@ export function createViewport(canvas) {
     }
   }
   function selectedOutline(rec, ghost, axis) {
-    const pts = rec.corners.map(projectVec),
+    const pts = rec.corners.map((p) => projectCorner(p, rec)),
       outlinePts = hull(pts);
     ctx.lineJoin = 'round';
     ctx.lineWidth = 3;
@@ -476,12 +573,43 @@ export function createViewport(canvas) {
       }
     }
   }
+  function updateRecord(rec, o) {
+    if (!rec || !sameModel(rec, o) || rec.id !== o.id) {
+      if (rec && gpu) gpu.clear(rec);
+      rec = bounds(o);
+      rec.changed = stamp;
+    } else if (rec.x !== o.position.x || rec.y !== o.position.y || rec.z !== o.position.z) {
+      // The painted path on wide grass terrain follows world X. All other translated
+      // objects retain the same local mesh and GPU buffer throughout a drag.
+      if (
+        rec.x !== o.position.x &&
+        rec.sx > 3 &&
+        rec.sz > 1 &&
+        ['ground', 'highland', 'slope'].includes(o.kind)
+      ) {
+        rec.verts = null;
+        if (gpu) gpu.clear(rec);
+      }
+      rec.x = o.position.x;
+      rec.y = o.position.y;
+      rec.z = o.position.z;
+      rec.changed = stamp;
+    }
+    rec.o = o;
+    rec.seen = stamp;
+    return rec;
+  }
   function draw(objects = [], options = {}) {
     lastObjects = objects;
     lastOptions = options;
     if (document.hidden) return;
+    stamp++;
     frameUpdate();
-    pixelRatio = Math.min(options.quality === 'low' ? 1 : 2, window.devicePixelRatio || 1);
+    const nativeRatio = window.devicePixelRatio || 1;
+    pixelRatio = options.quality === 'low' ? Math.min(1, nativeRatio * 0.75) : Math.min(2, nativeRatio);
+    frame.xLimit = (frame.w * 0.5 + 24) / frame.ppu;
+    frame.yLow = (-frame.h * 0.46 - 24) / frame.ppu;
+    frame.yHigh = (frame.h * 0.54 + 24) / frame.ppu;
     const w = Math.max(1, Math.round(frame.w * pixelRatio)),
       h = Math.max(1, Math.round(frame.h * pixelRatio));
     if (canvas.width !== w || canvas.height !== h) {
@@ -496,6 +624,8 @@ export function createViewport(canvas) {
     const bgState = [
       w,
       h,
+      frame.w,
+      frame.h,
       pixelRatio,
       camera.yaw,
       camera.pitch,
@@ -512,51 +642,55 @@ export function createViewport(canvas) {
       drawBackdrop(landscapeCtx, frame.w, frame.h, camera, options.visible?.back !== false);
       backdropKey = bgState;
     }
-    ctx.drawImage(landscape, 0, 0, frame.w, frame.h);
-    const present = new Set(),
-      visible = [];
+    const visible = [];
     for (const o of objects) {
-      present.add(o.id);
-      if (options.visible?.[o.layer] === false) continue;
-      // Editor mutations can update an existing record in place.
-      const key = [
-        o.kind,
-        o.typeId,
-        o.settings?.facing,
-        ...vec(o.size),
-        ...vec(o.position),
-        ...vec(o.rotation),
-      ].join('|');
-      let rec = cache.get(o.id);
-      if (!rec || rec.key !== key) {
-        if (rec && gpu) gpu.clear(rec);
-        rec = bounds(o);
-        rec.key = key;
-        cache.set(o.id, rec);
-      }
-      rec.o = o;
-      if (within(rec)) {
+      if (options.visible?.[o.layer] === false || !inRange(o)) continue;
+      const old = cache.get(o.id),
+        rec = updateRecord(old, o);
+      if (old !== rec) cache.set(o.id, rec);
+      if (screenBounds(rec)) {
         if (!rec.verts) buildVertices(rec);
         visible.push(rec);
       }
     }
     for (const [id, rec] of cache) {
-      if (!present.has(id)) {
+      if (stamp - rec.seen > 3) {
         if (gpu) gpu.clear(rec);
         cache.delete(id);
       }
     }
+    if (options.ghost) {
+      preview = updateRecord(preview, options.ghost);
+      if (!preview.verts) buildVertices(preview, true);
+      screenBounds(preview);
+    } else preview = null;
+    const nextKey = [bgState, camera.z, camera.scale, !!options.grid, options.shadows !== false].join('|');
+    const redrawBody =
+      nextKey !== stageKey ||
+      preview !== lastGhost ||
+      preview?.changed === stamp ||
+      visible.length !== active.length ||
+      visible.some((r, i) => r !== active[i] || r.changed === stamp);
     active = visible;
-    const ghost = options.ghost ? buildVertices(bounds(options.ghost), true) : null;
-    const grid = gridData(options),
-      shade = options.shadows === false ? new Float32Array(0) : shadows(visible);
-    frame.depthSpan = 120;
-    for (const r of ghost ? [...visible, ghost] : visible)
-      for (const p of r.corners)
-        frame.depthSpan = Math.max(frame.depthSpan, Math.abs(dot(sub(p, vec(camera)), frame.near)) + 2);
-    if (gpu && gpu.draw(visible, ghost, grid, shade, frame, camera))
-      ctx.drawImage(surface, 0, 0, frame.w, frame.h);
-    else fallback(ghost ? [...visible, ghost] : visible, grid, shade);
+    const ghost = preview;
+    if (redrawBody) {
+      if (stageCanvas.width !== w || stageCanvas.height !== h) {
+        stageCanvas.width = w;
+        stageCanvas.height = h;
+      }
+      stageCtx.setTransform(pixelRatio, 0, 0, pixelRatio, 0, 0);
+      stageCtx.drawImage(landscape, 0, 0, frame.w, frame.h);
+      const grid = gridData(options),
+        shade = options.shadows === false ? EMPTY_VERTICES : shadows(visible);
+      frame.depthSpan = Math.max(120, ghost ? ghost.depth + 2 : 0);
+      for (const r of visible) frame.depthSpan = Math.max(frame.depthSpan, r.depth + 2);
+      if (gpu && gpu.draw(visible, ghost, grid, shade, frame, camera))
+        stageCtx.drawImage(surface, 0, 0, frame.w, frame.h);
+      else fallback(stageCtx, ghost ? [...visible, ghost] : visible, grid, shade);
+      stageKey = nextKey;
+      lastGhost = ghost;
+    }
+    ctx.drawImage(stageCanvas, 0, 0, frame.w, frame.h);
     const selected = new Set(options.selected ?? []);
     for (const rec of visible) {
       if (selected.has(rec.o.id)) selectedOutline(rec, false, options.resizeMode);
@@ -640,5 +774,17 @@ export function createViewport(canvas) {
     frameUpdate();
   }
   frameUpdate();
-  return { draw, hit, place, plane, pan, zoom, orbit, view, camera, project: (p) => projectVec(vec(p)) };
+  return {
+    draw,
+    hit,
+    place,
+    plane,
+    axisVector,
+    pan,
+    zoom,
+    orbit,
+    view,
+    camera,
+    project: (p) => projectVec(vec(p)),
+  };
 }

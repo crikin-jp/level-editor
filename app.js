@@ -1,6 +1,6 @@
-import { catalog, makeObject, newStage, sampleStage, validateStage } from './model.js';
+import { assertStage, catalog, freshId, makeObject, newStage, sampleStage } from './model.js';
 import {
-  saveStage,
+  saveStageSnapshot,
   loadStage,
   listStages,
   loadLastStage,
@@ -47,6 +47,24 @@ const state = {
   quality: 'high',
   resizeMode: null,
 };
+const graphicsKey = 'ridgeline:graphics:' + new URL('.', import.meta.url).pathname;
+try {
+  const graphics = JSON.parse(localStorage.getItem(graphicsKey));
+  if (graphics?.quality === 'low') state.quality = 'low';
+  if (typeof graphics?.shadows === 'boolean') state.shadows = graphics.shadows;
+} catch {
+  /* The editor can also run without access to browser preferences. */
+}
+function rememberGraphics() {
+  try {
+    localStorage.setItem(
+      graphicsKey,
+      JSON.stringify({ quality: state.quality, shadows: state.shadows }),
+    );
+  } catch {
+    /* Keep the chosen quality for this session. */
+  }
+}
 let prefs = defaults(),
   ghost = null,
   overlays = [],
@@ -55,6 +73,8 @@ let prefs = defaults(),
   redo = [],
   sequence = 0,
   writeQueue = Promise.resolve(),
+  pendingSave = null,
+  lastSaved = null,
   saveFailed = false,
   offline = false,
   updateWorker = null,
@@ -69,11 +89,28 @@ const dialog = $('#dialog'),
   canvas = $('#scene'),
   vp = createViewport(canvas);
 const objects = () => state.stage.objects;
-const selected = () =>
-  objects().filter(
-    (o) => state.selected.includes(o.id) && prefs.visible[o.layer] && !prefs.locked[o.layer],
-  );
-const available = (o) => prefs.visible[o.layer] && !prefs.locked[o.layer];
+const available = (o) => o && prefs.visible[o.layer] && !prefs.locked[o.layer];
+let indexedObjects, objectIndex;
+function index() {
+  const items = objects();
+  if (items !== indexedObjects) {
+    const byId = new Map(),
+      order = new Map(),
+      counts = { front: 0, play: 0, back: 0 };
+    items.forEach((o, i) => {
+      byId.set(o.id, o);
+      order.set(o.id, i);
+      counts[o.layer]++;
+    });
+    indexedObjects = items;
+    objectIndex = { byId, order, counts };
+  }
+  return objectIndex;
+}
+const selected = () => {
+  const { byId } = index();
+  return state.selected.map((id) => byId.get(id)).filter(available);
+};
 const snapshot = () => ({ stage: state.stage, selected: [...state.selected] });
 const round = (v) => Math.round(v * 1e6) / 1e6;
 const signature = (o) =>
@@ -107,14 +144,18 @@ function draw() {
       '自由視点';
   });
 }
-function thumbnails(root) {
-  for (const c of root.querySelectorAll('canvas[data-kind]'))
-    thumbnail(c, c.dataset.kind, c.dataset.type);
-}
+const thumbnailObserver = new IntersectionObserver((entries) => {
+  for (const { target, isIntersecting } of entries) {
+    if (!isIntersecting) continue;
+    thumbnailObserver.unobserve(target);
+    thumbnail(target, target.dataset.kind, target.dataset.type);
+  }
+});
 function catalogView() {
   const term = $('#search').value.trim().toLowerCase(),
     root = $('#catalog');
   const closed = new Set([...root.querySelectorAll('details:not([open])')].map((d) => d.dataset.group));
+  thumbnailObserver.disconnect();
   root.innerHTML = '';
   for (const group of [...new Set(catalog.map((t) => t.group))]) {
     const entries = catalog.filter(
@@ -154,177 +195,148 @@ function catalogView() {
     );
   }
   if (!root.children.length) root.innerHTML = '<p class="hint">一致する配置物がありません。</p>';
-  thumbnails(root);
+  for (const canvas of root.querySelectorAll('canvas[data-kind]')) thumbnailObserver.observe(canvas);
   icons(root);
   syncButtons();
 }
 function heading(n, t, unit = '') {
   return '<h3 class="prop-head">' + icon(n) + t + '<small class="unit">' + unit + '</small></h3>';
 }
-function vector(o, key, label, n, unit) {
-  return (
-    '<section class="prop-section">' +
-    heading(n, label, unit) +
-    '<div class="axis-line">' +
-    axes
-      .map((a, i) => {
-        const id = key + '-' + a,
-          title = label + ' ' + a.toUpperCase(),
-          val = round(o[key][a]);
-        return (
-          '<div class="axis-field" style="--axis:' +
-          axisColors[i] +
-          '"><label for="' +
-          id +
-          '"><b>' +
-          a.toUpperCase() +
-          '</b><input aria-label="' +
-          title +
-          '" id="' +
-          id +
-          '" data-vector="' +
-          key +
-          '" data-axis="' +
-          a +
-          '" type="number" step="any" ' +
-          (key === 'size' ? 'min="0.000001"' : '') +
-          ' value="' +
-          val +
-          '"></label><div class="stepper"><button data-step="' +
-          key +
-          '" data-axis="' +
-          a +
-          '" data-dir="-1" aria-label="' +
-          title +
-          'を減らす">−</button><button data-step="' +
-          key +
-          '" data-axis="' +
-          a +
-          '" data-dir="1" aria-label="' +
-          title +
-          'を増やす">＋</button></div></div>'
-        );
-      })
-      .join('') +
-    '</div>' +
-    (key === 'size'
+function vector(key, label, glyph, unit) {
+  const inputs = axes
+    .map((axis, i) => {
+      const id = key + '-' + axis,
+        title = label + ' ' + axis.toUpperCase();
+      const step = (dir, sign, verb) =>
+        `<button data-step="${key}" data-axis="${axis}" data-dir="${dir}" aria-label="${title}を${verb}">${sign}</button>`;
+      return `<div class="axis-field" style="--axis:${axisColors[i]}">
+      <label for="${id}"><b>${axis.toUpperCase()}</b><input aria-label="${title}" id="${id}" data-vector="${key}" data-axis="${axis}" type="number" step="any" ${key === 'size' ? 'min="0.000001"' : ''}></label>
+      <div class="stepper">${step(-1, '−', '減らす')}${step(1, '＋', '増やす')}</div>
+    </div>`;
+    })
+    .join('');
+  const labels = { x: '幅', y: '高さ', z: '奥行き' };
+  const resize =
+    key === 'size'
       ? '<div class="resize-options">' +
         axes
           .map(
             (a) =>
-              '<button data-resize="' +
-              a +
-              '" class="' +
-              (state.resizeMode === a ? 'on' : '') +
-              '" title="選択物をドラッグして変更">' +
-              { x: '幅', y: '高さ', z: '奥行き' }[a] +
-              'をドラッグ</button>',
+              `<button data-resize="${a}" title="選択物をドラッグして変更">${labels[a]}をドラッグ</button>`,
           )
           .join('') +
         '</div>'
-      : '') +
-    '</section>'
+      : '';
+  return `<section class="prop-section">${heading(glyph, label, unit)}<div class="axis-line">${inputs}</div>${resize}</section>`;
+}
+const settingLabels = {
+  pointId: '地点ID',
+  linkId: '接続先ID',
+  speed: '速度',
+  damage: 'ダメージ',
+  initiallyOpen: '初期状態で開く',
+};
+function settingFields(settings) {
+  return Object.keys(settingLabels).filter((key) =>
+    ['string', 'number', 'boolean'].includes(typeof settings[key]),
   );
 }
-function settingsView(o) {
-  let s = '<section class="prop-section">' + heading('settings', '個別設定');
-  if (o.kind === 'enemy')
-    s +=
-      '<label class="field">向き<select data-field="facing"><option value="left" ' +
-      (o.settings.facing === 'left' ? 'selected' : '') +
-      '>左向き</option><option value="right" ' +
-      (o.settings.facing === 'right' ? 'selected' : '') +
-      '>右向き</option></select></label>';
-  const labels = {
-    pointId: '地点ID',
-    linkId: '接続先ID',
-    speed: '速度',
-    damage: 'ダメージ',
-    initiallyOpen: '初期状態で開く',
-  };
-  for (const [key, label] of Object.entries(labels)) {
-    if (!(key in o.settings)) continue;
-    const val = o.settings[key];
-    s +=
-      '<label class="field">' +
-      label +
-      (typeof val === 'boolean'
-        ? '<select data-setting="' +
-          key +
-          '"><option value="false" ' +
-          (!val ? 'selected' : '') +
-          '>いいえ</option><option value="true" ' +
-          (val ? 'selected' : '') +
-          '>はい</option></select>'
-        : '<input data-setting="' +
-          key +
-          '" type="' +
-          (typeof val === 'number' ? 'number' : 'text') +
-          '" value="' +
-          esc(val) +
-          '">') +
-      '</label>';
+function settingsView(o, keys) {
+  let content =
+    o.kind === 'enemy'
+      ? '<label class="field">向き<select data-field="facing"><option value="left">左向き</option><option value="right">右向き</option></select></label>'
+      : '';
+  for (const key of keys) {
+    const type = typeof o.settings[key];
+    const control =
+      type === 'boolean'
+        ? `<select data-setting="${key}"><option value="false">いいえ</option><option value="true">はい</option></select>`
+        : `<input data-setting="${key}" type="${type === 'number' ? 'number' : 'text'}">`;
+    content += `<label class="field">${settingLabels[key]}${control}</label>`;
   }
+  return `<section class="prop-section">${heading('settings', '個別設定')}${content}
+    <details><summary class="hint">設定JSON</summary><label class="field"><textarea data-field="settings" rows="5" aria-label="個別設定JSON"></textarea></label></details></section>`;
+}
+function inspectorForm(o, multi, keys) {
+  const layers = Object.entries(names)
+    .map(([key, label]) => `<option value="${key}">${label}</option>`)
+    .join('');
+  const fields = multi
+    ? '<p class="hint">数値を変えると、選択した物体すべてに同じ差分が加わります。</p>'
+    : `<label class="field">名前<input data-field="name"></label>
+       <div class="control-pair"><label class="field">レイヤー<select data-field="layer">${layers}</select></label>
+       <label class="field">種類ID<input data-field="typeId"></label></div>`;
   return (
-    s +
-    '<details><summary class="hint">設定JSON</summary><label class="field"><textarea data-field="settings" rows="5" aria-label="個別設定JSON">' +
-    esc(JSON.stringify(o.settings, null, 2)) +
-    '</textarea></label></details></section>'
+    `<div class="obj-card"><canvas class="mini"></canvas><div><h3></h3><small></small><div class="tag"></div></div></div>${fields}` +
+    vector('position', '位置', 'move', 'm') +
+    vector('size', '寸法', 'scale', 'm') +
+    vector('rotation', '回転', 'orbit', '°') +
+    (multi ? '' : settingsView(o, keys))
   );
+}
+let inspectorLayout = '',
+  shownObject,
+  shownSettings;
+function updateValue(el, value) {
+  if (el.value !== String(value)) el.value = String(value);
 }
 function inspector() {
   const root = $('#properties'),
     items = selected(),
-    o = items[0];
+    o = items[0],
+    multi = items.length > 1;
   if (!o) {
-    root.innerHTML =
-      '<p class="empty-inspector">ステージ上の物体を選ぶと、位置や寸法を編集できます。</p>';
+    if (inspectorLayout !== 'empty')
+      root.innerHTML =
+        '<p class="empty-inspector">ステージ上の物体を選ぶと、位置や寸法を編集できます。</p>';
+    inspectorLayout = 'empty';
+    shownObject = shownSettings = null;
     syncButtons();
     return;
   }
-  const multi = items.length > 1,
-    t = signature(o);
-  let s =
-    '<div class="obj-card"><canvas class="mini" data-kind="' +
-    o.kind +
-    '" data-type="' +
-    esc(o.typeId) +
-    '"></canvas><div><h3>' +
-    esc(multi ? items.length + '個を選択中' : o.name) +
-    '</h3><small>' +
-    esc(multi ? '複数選択' : o.typeId) +
-    '</small><div class="tag">' +
-    esc(multi ? 'まとめて編集' : t?.group || o.kind) +
-    '</div></div></div>';
+  const keys = multi ? [] : settingFields(o.settings);
+  const layout = JSON.stringify([
+    o.id,
+    o.kind,
+    items.length,
+    keys.map((k) => [k, typeof o.settings[k]]),
+  ]);
+  // Rebuilding a form during blur would also detach the button receiving the user's click.
+  if (layout !== inspectorLayout) {
+    root.innerHTML = inspectorForm(o, multi, keys);
+    icons(root);
+    inspectorLayout = layout;
+    shownObject = shownSettings = null;
+  }
+  root.querySelector('.obj-card h3').textContent = multi ? items.length + '個を選択中' : o.name;
+  root.querySelector('.obj-card small').textContent = multi ? '複数選択' : o.typeId;
+  root.querySelector('.obj-card .tag').textContent = multi
+    ? 'まとめて編集'
+    : signature(o)?.group || o.kind;
   if (!multi) {
-    s +=
-      '<label class="field">名前<input data-field="name" value="' +
-      esc(o.name) +
-      '"></label><div class="control-pair"><label class="field">レイヤー<select data-field="layer">' +
-      Object.entries(names)
-        .map(
-          ([k, v]) =>
-            '<option value="' + k + '" ' + (k === o.layer ? 'selected' : '') + '>' + v + '</option>',
-        )
-        .join('') +
-      '</select></label><label class="field">種類ID<input data-field="typeId" value="' +
-      esc(o.typeId) +
-      '"></label></div>';
-  } else s += '<p class="hint">数値を変えると、選択した物体すべてに同じ差分が加わります。</p>';
-  s +=
-    vector(o, 'position', '位置', 'move', 'm') +
-    vector(o, 'size', '寸法', 'scale', 'm') +
-    vector(o, 'rotation', '回転', 'orbit', '°');
-  if (!multi) s += settingsView(o);
-  root.innerHTML = s;
-  thumbnails(root);
-  icons(root);
+    for (const field of root.querySelectorAll('input[data-field],select[data-field]')) {
+      const key = field.dataset.field;
+      updateValue(field, key === 'facing' ? (o.settings.facing === 'right' ? 'right' : 'left') : o[key]);
+    }
+    for (const field of root.querySelectorAll('[data-setting]'))
+      updateValue(field, o.settings[field.dataset.setting]);
+    if (shownSettings !== o.settings) {
+      updateValue(root.querySelector('textarea'), JSON.stringify(o.settings, null, 2));
+      shownSettings = o.settings;
+    }
+  }
+  if (shownObject?.typeId !== o.typeId) thumbnail(root.querySelector('.mini'), o.kind, o.typeId);
+  for (const field of root.querySelectorAll('[data-vector]'))
+    updateValue(field, round(o[field.dataset.vector][field.dataset.axis]));
+  for (const button of root.querySelectorAll('[data-resize]'))
+    button.classList.toggle('on', state.resizeMode === button.dataset.resize);
+  shownObject = o;
   syncButtons();
 }
 function rows() {
   return Object.keys(names)
     .map((k) => {
-      const count = objects().filter((o) => o.layer === k).length;
+      const count = index().counts[k];
       return (
         '<div class="layer-row ' +
         (state.layer === k ? 'current' : '') +
@@ -363,10 +375,14 @@ function rows() {
     })
     .join('');
 }
+let lastLayerHtml = '';
 function layers() {
   const html = rows();
-  $('#layer-rows').innerHTML = html;
-  icons($('#layer-rows'));
+  if (lastLayerHtml !== html) {
+    $('#layer-rows').innerHTML = html;
+    icons($('#layer-rows'));
+    lastLayerHtml = html;
+  }
   $('#object-count').textContent = objects().length + ' オブジェクト';
   $('#active-layer').textContent = '編集レイヤー　' + names[state.layer];
   if (dialog.open && dialogPage === 'layers') {
@@ -390,7 +406,8 @@ function syncButtons() {
     t.classList.toggle('active', t.dataset.template === state.type && state.mode === 'place');
   for (const name of ['delete', 'duplicate', 'undo', 'redo'])
     for (const b of $$('[data-act="' + name + '"]'))
-      b.disabled = name === 'undo' ? !undo.length : name === 'redo' ? !redo.length : !selected().length;
+      b.disabled =
+        name === 'undo' ? !undo.length : name === 'redo' ? !redo.length : !state.selected.length;
   canvas.style.cursor = {
     pan: 'grab',
     orbit: 'grab',
@@ -403,19 +420,21 @@ function refresh() {
   $('#stage-name').textContent = state.stage.name;
   layers();
   inspector();
-  syncButtons();
   draw();
 }
 function save() {
   const s = state.stage,
-    ticket = ++sequence,
     el = $('#saved');
+  if (pendingSave?.stage === s) return pendingSave.promise;
+  if (!pendingSave && lastSaved === s && !saveFailed) return Promise.resolve();
+  const ticket = ++sequence;
   el.textContent = '保存中';
   el.dataset.error = 'false';
-  const task = writeQueue.then(() => saveStage(s));
+  const task = writeQueue.then(() => saveStageSnapshot(s));
   writeQueue = task.catch(() => {});
-  return task
+  const promise = task
     .then(() => {
+      lastSaved = s;
       if (ticket === sequence) {
         saveFailed = false;
         el.dataset.error = 'false';
@@ -430,18 +449,19 @@ function save() {
         toast('保存できません。ファイルから再試行またはJSON書き出しを選べます。');
       }
       throw err;
+    })
+    .finally(() => {
+      if (ticket === sequence) pendingSave = null;
     });
+  pendingSave = { stage: s, promise };
+  return promise;
 }
 function autosave() {
   void save().catch(() => {});
 }
 function change(next, ids = state.selected) {
-  if (JSON.stringify(next) === JSON.stringify(state.stage)) {
-    setSelection(ids);
-    return;
-  }
   try {
-    validateStage(next);
+    assertStage(next, state.stage);
   } catch (error) {
     toast(error.message);
     inspector();
@@ -459,17 +479,38 @@ function changeObjects(items, ids = state.selected) {
   change({ ...state.stage, objects: items }, ids);
 }
 function setSelection(ids) {
-  state.selected = ids.filter((id) => objects().some((o) => o.id === id && available(o)));
+  const { byId, order } = index();
+  state.selected = [...new Set(ids)]
+    .filter((id) => available(byId.get(id)))
+    .sort((a, b) => order.get(a) - order.get(b));
   state.resizeMode = null;
   inspector();
   draw();
 }
 function replace(items) {
   if (!items?.length) return;
-  const map = new Map(items.map((o) => [o.id, o]));
+  const map = new Map(),
+    { byId } = index();
+  for (const after of items) {
+    const before = byId.get(after.id);
+    if (!available(before) || before === after) continue;
+    // Edits share all untouched fields, including game-specific JSON.
+    const changed = Object.keys(after).some((key) => {
+      if (before[key] === after[key]) return false;
+      return (
+        typeof after[key] !== 'object' || JSON.stringify(before[key]) !== JSON.stringify(after[key])
+      );
+    });
+    if (changed) map.set(after.id, after);
+  }
+  if (!map.size) {
+    inspector();
+    return;
+  }
   changeObjects(objects().map((o) => map.get(o.id) || o));
 }
 function mode(which) {
+  abortGesture();
   state.mode = which;
   state.resizeMode = null;
   syncButtons();
@@ -498,6 +539,7 @@ function closePanel() {
   panel('');
 }
 function history(back) {
+  abortGesture();
   const source = back ? undo : redo,
     dest = back ? redo : undo;
   const past = source.pop();
@@ -541,7 +583,7 @@ function pick(hits, extend) {
     'pick',
     hits
       .map((id) => {
-        const o = objects().find((x) => x.id === id);
+        const o = index().byId.get(id);
         return (
           '<button data-pick="' +
           esc(id) +
@@ -557,9 +599,10 @@ function pick(hits, extend) {
   );
 }
 function duplicate() {
+  abortGesture();
   const items = selected().map((o) => {
     const item = structuredClone(o);
-    item.id = makeObject('ground:grass').id;
+    item.id = freshId();
     item.position.x = round(item.position.x + state.step);
     return item;
   });
@@ -570,6 +613,7 @@ function duplicate() {
     );
 }
 function remove() {
+  abortGesture();
   const ids = new Set(selected().map((o) => o.id));
   if (ids.size)
     changeObjects(
@@ -616,16 +660,22 @@ function stageForm(creating) {
     if (creating) {
       guardSwitch(() => switchStage(newStage(name)));
     } else {
-      change({ ...state.stage, name });
+      if (state.stage.name !== name) change({ ...state.stage, name });
       dialog.close();
     }
   };
   $('#name-input').select();
 }
+async function saveCurrent() {
+  let saving;
+  do {
+    saving = state.stage;
+    await save();
+  } while (saving !== state.stage);
+}
 async function guardSwitch(go) {
   try {
-    await save();
-    go();
+    await saveCurrent();
   } catch {
     popup(
       'save-fail',
@@ -635,7 +685,9 @@ async function guardSwitch(go) {
         act('retry', 'save', '再試行'),
     );
     menuDialogSnapshot = go;
+    return;
   }
+  await go();
 }
 function fileMenu() {
   menu(
@@ -706,7 +758,7 @@ function showDisplay() {
       '</select></label><label>配置するZ座標 <input id="layer-z" type="number" step="any" value="' +
       prefs.z[state.layer] +
       '"> m</label>' +
-      (updateWorker ? act('update', 'download', '保存して更新を適用') : '') +
+      act('update', 'download', '保存して更新を適用', updateWorker ? '' : 'hidden') +
       (installEvent ? act('install', 'plus', 'ホーム画面に追加') : '') +
       '</div><p class="home-state">' +
       (offline ? 'オフライン利用可' : 'オフライン準備中') +
@@ -757,12 +809,15 @@ async function action(a) {
     downloadStage(state.stage);
     const go = menuDialogSnapshot;
     menuDialogSnapshot = null;
-    go?.();
+    await go?.();
     return;
   }
   if (a === 'retry') {
-    await save();
-    if (dialog.open) dialog.close();
+    await saveCurrent();
+    const go = dialogPage === 'save-fail' ? menuDialogSnapshot : null;
+    menuDialogSnapshot = null;
+    if (go) await go();
+    else if (dialog.open) dialog.close();
     return;
   }
   if (a === 'duplicate') {
@@ -865,8 +920,10 @@ async function action(a) {
     return;
   }
   if (a === 'update' && updateWorker) {
-    await save();
-    await updateWorker();
+    const applyUpdate = updateWorker;
+    await saveCurrent();
+    await applyUpdate();
+    await saveCurrent();
     location.reload();
     return;
   }
@@ -891,6 +948,7 @@ document.addEventListener('click', async (e) => {
       return;
     }
     if (b.dataset.resize) {
+      abortGesture();
       const v = b.dataset.resize;
       state.mode = 'select';
       state.resizeMode = state.resizeMode === v ? null : v;
@@ -914,11 +972,13 @@ document.addEventListener('click', async (e) => {
       return;
     }
     if (b.dataset.layer) {
+      abortGesture();
       state.layer = b.dataset.layer;
       layers();
       return;
     }
     if (b.dataset.layertoggle) {
+      abortGesture();
       const field = b.dataset.layertoggle,
         k = b.dataset.key;
       prefs[field][k] = !prefs[field][k];
@@ -933,8 +993,12 @@ document.addEventListener('click', async (e) => {
       return;
     }
     if (b.dataset.openStage !== undefined) {
-      const stage = await loadStage(storeChoice[Number(b.dataset.openStage)].id);
-      if (stage) await guardSwitch(() => switchStage(stage));
+      const id = storeChoice[Number(b.dataset.openStage)].id;
+      await guardSwitch(async () => {
+        const stage = await loadStage(id);
+        if (stage) switchStage(stage);
+        else toast('保存済みのステージを読み込めませんでした');
+      });
       return;
     }
   } catch (error) {
@@ -950,12 +1014,14 @@ document.addEventListener('change', (e) => {
   }
   if (el.dataset.pref) {
     state[el.dataset.pref] = el.checked;
+    if (el.dataset.pref === 'shadows') rememberGraphics();
     syncButtons();
     draw();
     return;
   }
   if (el.id === 'quality') {
     state.quality = el.value;
+    rememberGraphics();
     draw();
     return;
   }
@@ -980,6 +1046,7 @@ document.addEventListener('change', (e) => {
       if (!settings || Array.isArray(settings) || typeof settings !== 'object') throw Error();
       objectEdit((o) => ({ ...o, settings }));
     } catch {
+      shownSettings = null;
       toast('個別設定はJSONオブジェクトで入力してください');
       inspector();
     }
@@ -1016,7 +1083,8 @@ $('#file-input').addEventListener('change', async (e) => {
   e.target.value = '';
   if (!file) return;
   try {
-    const value = validateStage(JSON.parse((await file.text()).replace(/^\uFEFF/, '')));
+    const value = JSON.parse((await file.text()).replace(/^\uFEFF/, ''));
+    assertStage(value);
     await guardSwitch(() => {
       switchStage(value);
       toast('「' + value.name + '」を読み込みました');
@@ -1044,7 +1112,9 @@ dialog.addEventListener('click', (e) => {
   }
 });
 dialog.addEventListener('close', () => {
+  if (dialog.open) return;
   pendingSelect = null;
+  menuDialogSnapshot = null;
   dialogPage = '';
 });
 window.addEventListener('beforeinstallprompt', (e) => {
@@ -1056,7 +1126,13 @@ window.addEventListener('appinstalled', () => {
 });
 const abortGesture = bindScene(canvas, {
   viewport: vp,
-  state: () => ({ ...state, objects: objects(), visible: prefs.visible, locked: prefs.locked }),
+  state: () => ({
+    ...state,
+    objects: objects(),
+    objectsById: index().byId,
+    visible: prefs.visible,
+    locked: prefs.locked,
+  }),
   notify: toast,
   draw,
   select: setSelection,
@@ -1138,7 +1214,10 @@ async function start() {
     $('#saved').textContent = '保存できません';
     toast(err.message);
   }
-  if (restored) state.stage = restored;
+  if (restored) {
+    state.stage = restored;
+    lastSaved = restored;
+  }
   state.selected = objects().some((o) => o.id === 'moss-slime') ? ['moss-slime'] : [];
   ready = true;
   refresh();
@@ -1152,9 +1231,12 @@ async function start() {
     updateWorker = update;
     const el = $('#offline');
     el.classList.toggle('ready', ok);
+    $('#saved').classList.toggle('offline-ready', ok);
     el.innerHTML = '<b></b>' + (ok ? 'オフライン利用可' : 'オフライン準備中');
-    if (dialogPage === 'home') home();
-    if (dialogPage === 'display') showDisplay();
+    const status = dialog.querySelector('.home-state');
+    if (status) status.textContent = ok ? 'オフライン利用可' : 'オフライン準備中';
+    const updateButton = dialog.querySelector('[data-act="update"]');
+    if (updateButton) updateButton.hidden = !update;
     if (update) {
       toast('更新があります。表示設定から保存して適用できます。');
       $('#saved').title = '表示設定から更新できます';

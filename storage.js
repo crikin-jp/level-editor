@@ -1,4 +1,4 @@
-import { validateStage } from './model.js';
+import { assertStage, validateStage } from './model.js';
 
 const databaseName = 'level-editor:' + new URL('.', import.meta.url).pathname;
 let database;
@@ -57,20 +57,38 @@ function read(request) {
 }
 
 export async function saveStage(value) {
-  const stage = validateStage(value);
+  // Callers may mutate their original as soon as this function returns.
+  return saveStageSnapshot(validateStage(value));
+}
+
+/** Save a validated, immutable editor revision. IndexedDB snapshots it in put(). */
+export async function saveStageSnapshot(stage) {
   const db = await openDatabase();
   const transaction = db.transaction(['stages', 'catalog', 'state'], 'readwrite');
   const done = completed(transaction);
-  transaction.objectStore('stages').put(stage);
-  transaction.objectStore('catalog').put({ id: stage.id, name: stage.name, updatedAt: Date.now() });
-  transaction.objectStore('state').put(stage.id, 'last');
+  try {
+    transaction.objectStore('stages').put(stage);
+    transaction.objectStore('catalog').put({ id: stage.id, name: stage.name, updatedAt: Date.now() });
+    transaction.objectStore('state').put(stage.id, 'last');
+  } catch (error) {
+    // A synchronous failure while queuing a later request must also roll back earlier puts.
+    transaction.abort();
+    await done.catch(() => {});
+    throw error;
+  }
   await done;
+}
+
+function checkedRecord(result) {
+  if (!result) return null;
+  // IndexedDB has already returned an isolated structured clone.
+  assertStage(result);
+  return result;
 }
 
 export async function loadStage(id) {
   const db = await openDatabase();
-  const result = await read(db.transaction('stages').objectStore('stages').get(id));
-  return result ? validateStage(result) : null;
+  return checkedRecord(await read(db.transaction('stages').objectStore('stages').get(id)));
 }
 
 export async function listStages() {
@@ -81,12 +99,21 @@ export async function listStages() {
 
 export async function loadLastStage() {
   const db = await openDatabase();
-  const id = await read(db.transaction('state').objectStore('state').get('last'));
-  return id ? loadStage(id) : null;
+  // Keep the pointer and its document in one read transaction if another tab is saving.
+  const transaction = db.transaction(['state', 'stages']);
+  const request = transaction.objectStore('state').get('last');
+  const result = await new Promise((resolve, reject) => {
+    request.onerror = () => reject(request.error);
+    request.onsuccess = () => {
+      if (!request.result) return resolve(null);
+      resolve(read(transaction.objectStore('stages').get(request.result)));
+    };
+  });
+  return checkedRecord(result);
 }
 
 function exportData(stage) {
-  validateStage(stage);
+  assertStage(stage);
   const cleaned = Array.from(stage.name, (c) =>
     c.charCodeAt(0) < 32 || '<>:"/\\|?*'.includes(c) ? '_' : c,
   ).join('');
@@ -182,13 +209,23 @@ export async function registerOffline(callback) {
   }
   if (!registration) return;
 
-  let revision = 0;
+  let revision = 0, lastReady = false, lastWaiting = null, checkingWorker, check;
   const publish = async () => {
     const token = ++revision;
     const active = registration.active;
-    const ready = !!active && (await askWorker(active));
+    // ready, controllerchange and statechange often announce the same activation together.
+    if (active && active !== checkingWorker) {
+      checkingWorker = active;
+      check = askWorker(active).finally(() => {
+        if (checkingWorker === active) checkingWorker = null;
+      });
+    }
+    const ready = !!active && (await check);
     if (token !== revision) return;
     const waiting = registration.waiting;
+    if (ready === lastReady && waiting === lastWaiting) return;
+    lastReady = ready;
+    lastWaiting = waiting;
     const update = active && waiting ? () => activate(waiting) : undefined;
     callback({ ready, update });
   };
