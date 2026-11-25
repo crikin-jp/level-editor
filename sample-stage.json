@@ -1,0 +1,363 @@
+{
+  "format": "level-editor",
+  "version": 1,
+  "id": "windward-ruins",
+  "name": "風渡りの遺跡",
+  "objects": [
+    {
+      "id": "western-terrace",
+      "name": "草地",
+      "kind": "ground",
+      "typeId": "ground:grass",
+      "position": {
+        "x": -9.1,
+        "y": -2.4,
+        "z": 0
+      },
+      "rotation": {
+        "x": 0,
+        "y": 0,
+        "z": 0
+      },
+      "size": {
+        "x": 8.4,
+        "y": 2.4,
+        "z": 4.8
+      },
+      "layer": "play",
+      "settings": {}
+    },
+    {
+      "id": "central-terrace",
+      "name": "草地",
+      "kind": "ground",
+      "typeId": "ground:grass",
+      "position": {
+        "x": -0.9,
+        "y": -2.4,
+        "z": 0
+      },
+      "rotation": {
+        "x": 0,
+        "y": 0,
+        "z": 0
+      },
+      "size": {
+        "x": 6.8,
+        "y": 2.9,
+        "z": 4.3
+      },
+      "layer": "play",
+      "settings": {}
+    },
+    {
+      "id": "eastern-terrace",
+      "name": "高台",
+      "kind": "highland",
+      "typeId": "highland:grass",
+      "position": {
+        "x": 8.55,
+        "y": -2.4,
+        "z": 0
+      },
+      "rotation": {
+        "x": 0,
+        "y": 0,
+        "z": 0
+      },
+      "size": {
+        "x": 9.3,
+        "y": 3.55,
+        "z": 4.8
+      },
+      "layer": "play",
+      "settings": {}
+    },
+    {
+      "id": "first-step",
+      "name": "固定足場",
+      "kind": "platform",
+      "typeId": "platform:stone",
+      "position": {
+        "x": -4.65,
+        "y": 1.08,
+        "z": 0
+      },
+      "rotation": {
+        "x": 0,
+        "y": 0,
+        "z": 0
+      },
+      "size": {
+        "x": 2.65,
+        "y": 0.45,
+        "z": 2.1
+      },
+      "layer": "play",
+      "settings": {}
+    },
+    {
+      "id": "second-step",
+      "name": "固定足場",
+      "kind": "platform",
+      "typeId": "platform:stone",
+      "position": {
+        "x": 2.85,
+        "y": 2.15,
+        "z": 0
+      },
+      "rotation": {
+        "x": 0,
+        "y": 0,
+        "z": 0
+      },
+      "size": {
+        "x": 2.5,
+        "y": 0.45,
+        "z": 2.1
+      },
+      "layer": "play",
+      "settings": {}
+    },
+    {
+      "id": "west-flag",
+      "name": "開始地点",
+      "kind": "start",
+      "typeId": "start:flag",
+      "position": {
+        "x": -11.25,
+        "y": 0,
+        "z": 0
+      },
+      "rotation": {
+        "x": 0,
+        "y": 0,
+        "z": 0
+      },
+      "size": {
+        "x": 0.85,
+        "y": 1.85,
+        "z": 0.5
+      },
+      "layer": "play",
+      "settings": {
+        "pointId": "start"
+      }
+    },
+    {
+      "id": "moss-slime",
+      "name": "スライム",
+      "kind": "enemy",
+      "typeId": "enemy:slime",
+      "position": {
+        "x": -7,
+        "y": 0,
+        "z": 0
+      },
+      "rotation": {
+        "x": 0,
+        "y": 0,
+        "z": 0
+      },
+      "size": {
+        "x": 1.15,
+        "y": 0.85,
+        "z": 0.95
+      },
+      "layer": "play",
+      "settings": {
+        "facing": "left"
+      }
+    },
+    {
+      "id": "first-amber",
+      "name": "琥珀のかけら",
+      "kind": "collectible",
+      "typeId": "collectible:amber",
+      "position": {
+        "x": -4.7,
+        "y": 1.9,
+        "z": 0
+      },
+      "rotation": {
+        "x": 0,
+        "y": 0,
+        "z": 0
+      },
+      "size": {
+        "x": 0.5,
+        "y": 0.65,
+        "z": 0.44
+      },
+      "layer": "play",
+      "settings": {}
+    },
+    {
+      "id": "midpoint",
+      "name": "チェックポイント",
+      "kind": "checkpoint",
+      "typeId": "checkpoint:beacon",
+      "position": {
+        "x": -1.55,
+        "y": 0.5,
+        "z": 0
+      },
+      "rotation": {
+        "x": 0,
+        "y": 0,
+        "z": 0
+      },
+      "size": {
+        "x": 0.7,
+        "y": 1.45,
+        "z": 0.65
+      },
+      "layer": "play",
+      "settings": {
+        "pointId": "checkpoint"
+      }
+    },
+    {
+      "id": "second-amber",
+      "name": "琥珀のかけら",
+      "kind": "collectible",
+      "typeId": "collectible:amber",
+      "position": {
+        "x": 2.85,
+        "y": 3.03,
+        "z": 0
+      },
+      "rotation": {
+        "x": 0,
+        "y": 0,
+        "z": 0
+      },
+      "size": {
+        "x": 0.5,
+        "y": 0.65,
+        "z": 0.44
+      },
+      "layer": "play",
+      "settings": {}
+    },
+    {
+      "id": "cliff-sentinel",
+      "name": "石の番兵",
+      "kind": "enemy",
+      "typeId": "enemy:sentinel",
+      "position": {
+        "x": 6.6,
+        "y": 1.15,
+        "z": 0
+      },
+      "rotation": {
+        "x": 0,
+        "y": 0,
+        "z": 0
+      },
+      "size": {
+        "x": 0.95,
+        "y": 1.45,
+        "z": 0.85
+      },
+      "layer": "play",
+      "settings": {
+        "facing": "left"
+      }
+    },
+    {
+      "id": "old-chest",
+      "name": "宝箱",
+      "kind": "chest",
+      "typeId": "chest:wood",
+      "position": {
+        "x": 9.35,
+        "y": 1.15,
+        "z": -0.6
+      },
+      "rotation": {
+        "x": 0,
+        "y": 0,
+        "z": 0
+      },
+      "size": {
+        "x": 1.05,
+        "y": 0.85,
+        "z": 0.82
+      },
+      "layer": "play",
+      "settings": {}
+    },
+    {
+      "id": "east-gate",
+      "name": "ゴール",
+      "kind": "goal",
+      "typeId": "goal:gate",
+      "position": {
+        "x": 11.7,
+        "y": 1.15,
+        "z": 0
+      },
+      "rotation": {
+        "x": 0,
+        "y": 0,
+        "z": 0
+      },
+      "size": {
+        "x": 1.2,
+        "y": 2.15,
+        "z": 0.75
+      },
+      "layer": "play",
+      "settings": {
+        "pointId": "goal"
+      }
+    },
+    {
+      "id": "ruined-wall",
+      "name": "石壁",
+      "kind": "wall",
+      "typeId": "wall:stone",
+      "position": {
+        "x": -8.75,
+        "y": 0,
+        "z": -1.85
+      },
+      "rotation": {
+        "x": 0,
+        "y": 0,
+        "z": 0
+      },
+      "size": {
+        "x": 1.05,
+        "y": 1.55,
+        "z": 0.8
+      },
+      "layer": "back",
+      "settings": {}
+    },
+    {
+      "id": "fallen-stone",
+      "name": "石ブロック",
+      "kind": "block",
+      "typeId": "block:stone",
+      "position": {
+        "x": 7.85,
+        "y": 1.15,
+        "z": 1.85
+      },
+      "rotation": {
+        "x": 0,
+        "y": 0,
+        "z": 0
+      },
+      "size": {
+        "x": 1.15,
+        "y": 0.48,
+        "z": 0.6
+      },
+      "layer": "front",
+      "settings": {}
+    }
+  ]
+}

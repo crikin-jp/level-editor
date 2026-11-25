@@ -1,0 +1,18 @@
+{
+  "id": "./",
+  "name": "RIDGELINE Level Editor",
+  "short_name": "Level Editor",
+  "description": "地形・足場・敵を配置できる2.5Dステージエディター",
+  "lang": "ja",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "orientation": "any",
+  "background_color": "#191e21",
+  "theme_color": "#191e21",
+  "icons": [
+    { "src": "icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any" },
+    { "src": "icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any" },
+    { "src": "icon-maskable.png", "sizes": "512x512", "type": "image/png", "purpose": "maskable" }
+  ]
+}
